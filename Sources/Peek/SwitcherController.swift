@@ -28,7 +28,13 @@ final class SwitcherController {
 
     /// Most recently used windows, newest first. Drives the order in the switcher so a
     /// quick Cmd-Tab always flips back to the window you came from.
+    ///
+    /// Gefüttert von `observeFocus`, nicht nur von Peek selbst: Wechsel per Maus, Dock oder
+    /// Klick müssen genauso zählen. Vorher kannte die Liste nur Fenster, die über Peek
+    /// angesteuert wurden — nach einer Stunde Maus-Arbeit rangierten die alten Peek-Ziele vor
+    /// dem eigentlich letzten Fenster, das dann irgendwo bei Position 10 lag (Nick, 2026-09-18).
     private var mruWindowIDs: [CGWindowID] = []
+    private var focusObserver: AXObserver?
     private var sessionID = 0
 
     private func bumpMRU(_ id: CGWindowID) {
@@ -62,6 +68,73 @@ final class SwitcherController {
             }
         }
         createEventTap()
+        startFocusTracking()
+    }
+
+    // MARK: - Focus tracking
+
+    /// Follows the focused window of whichever app is frontmost. An AXObserver only watches
+    /// one process, so it is re-created whenever another app comes to the front.
+    private func startFocusTracking() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.observeFocus(of: Self.windowOwnerPID(of: app))
+        }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            observeFocus(of: Self.windowOwnerPID(of: front))
+        }
+    }
+
+    private func observeFocus(of pid: pid_t) {
+        if let old = focusObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .commonModes)
+            focusObserver = nil
+        }
+        let callback: AXObserverCallback = { _, element, _, refcon in
+            guard let refcon else { return }
+            let controller = Unmanaged<SwitcherController>.fromOpaque(refcon).takeUnretainedValue()
+            if let id = SwitcherController.windowID(of: element) { controller.bumpMRU(id) }
+        }
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+        AXObserverAddNotification(observer, AXUIElementCreateApplication(pid),
+                                  kAXFocusedWindowChangedNotification as CFString,
+                                  Unmanaged.passUnretained(self).toOpaque())
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        focusObserver = observer
+        if let id = focusedWindowID(of: pid) { bumpMRU(id) }
+    }
+
+    /// The frontmost app's focused window — nil when it has none, e.g. Finder showing
+    /// only the desktop.
+    private func focusedWindowID(of pid: pid_t) -> CGWindowID? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
+                                            kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return Self.windowID(of: value as! AXUIElement)
+    }
+
+    /// The process that actually owns the app's windows. Chrome web apps (Gemini, Gmail …)
+    /// run as their own process `com.google.Chrome.app.<id>`, which becomes frontmost, but
+    /// their windows belong to Chrome itself. Asking the shim for its focused window returned
+    /// nothing, so Gemini never reached the head of the history and Cmd-Tab jumped past it
+    /// (Nick, 2026-10-05). Same scheme for Edge and Brave.
+    private static func windowOwnerPID(of app: NSRunningApplication) -> pid_t {
+        guard let bundleID = app.bundleIdentifier, let range = bundleID.range(of: ".app.") else {
+            return app.processIdentifier
+        }
+        let browserID = String(bundleID[..<range.lowerBound])
+        return NSRunningApplication.runningApplications(withBundleIdentifier: browserID).first?.processIdentifier
+            ?? app.processIdentifier
+    }
+
+    private static func windowID(of element: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(element, &id) == .success, id != 0 else { return nil }
+        return id
     }
 
     // MARK: - Event tap
@@ -168,14 +241,17 @@ final class SwitcherController {
     private func begin(mode: SwitcherMode, backwards: Bool) {
         var windows = WindowManager.listWindows()
         if mode == .currentApp {
-            let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let frontPid = NSWorkspace.shared.frontmostApplication.map(Self.windowOwnerPID)
             windows = windows.filter { $0.pid == frontPid }
         }
         guard !windows.isEmpty else { return }
 
-        // Move the currently focused (frontmost) window to the head of the history, then
-        // sort by history — this puts the previous window at position 2
-        bumpMRU(windows[0].id)
+        // Move the focused window to the head of the history, then sort by history — this
+        // puts the previous window at position 2. Deliberately the AX focus and not
+        // `windows[0]`: with the desktop clicked, Finder is frontmost but owns no window, and
+        // the z-order head is the window you actually want to go back to.
+        let focused = NSWorkspace.shared.frontmostApplication.flatMap { focusedWindowID(of: Self.windowOwnerPID(of: $0)) }
+        if let focused { bumpMRU(focused) }
         windows = sortedByMRU(windows)
 
         // Letztes bekanntes Bild SOFORT setzen, damit das Raster gefüllt aufgeht statt sich
@@ -192,8 +268,9 @@ final class SwitcherController {
         mouseLocationAtOpen = NSEvent.mouseLocation
         state.windows = windows
         state.columns = columnCount(for: windows.count)
+        // Start on the second entry only when the first one is the window we are already in
         if windows.count > 1 {
-            state.selectedIndex = backwards ? windows.count - 1 : 1
+            state.selectedIndex = backwards ? windows.count - 1 : (windows[0].id == focused ? 1 : 0)
         } else {
             state.selectedIndex = 0
         }

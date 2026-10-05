@@ -112,8 +112,6 @@ and [Rectangle](https://github.com/rxhanson/Rectangle) use. There is no public A
 
 - Windows minimized to the Dock are listed and get un-minimized when picked, but have no
   live thumbnail
-- If one app has windows on several Spaces, switching may land on the wrong Space first;
-  doing this properly needs private `CGS` APIs
 - The most-recently-used history lives in memory, so the very first switch after a restart
   falls back to z-order
 

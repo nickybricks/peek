@@ -16,6 +16,20 @@ struct WindowInfo: Identifiable {
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+// Private Space-APIs (ebenfalls der AltTab-Weg). Nötig, weil die Accessibility-API Fenster
+// auf anderen Spaces gar nicht auflistet — siehe `raise`.
+private typealias CGSConnectionID = UInt32
+@_silgen_name("CGSMainConnectionID")
+private func CGSMainConnectionID() -> CGSConnectionID
+@_silgen_name("CGSGetActiveSpace")
+private func CGSGetActiveSpace(_ connection: CGSConnectionID) -> UInt64
+@_silgen_name("CGSCopySpacesForWindows")
+private func CGSCopySpacesForWindows(_ connection: CGSConnectionID, _ mask: Int, _ windows: CFArray) -> CFArray?
+@_silgen_name("CGSCopyManagedDisplayForSpace")
+private func CGSCopyManagedDisplayForSpace(_ connection: CGSConnectionID, _ space: UInt64) -> CFString
+@_silgen_name("CGSManagedDisplaySetCurrentSpace")
+private func CGSManagedDisplaySetCurrentSpace(_ connection: CGSConnectionID, _ display: CFString, _ space: UInt64) -> CGError
+
 enum WindowManager {
 
     /// Normal windows across all Spaces: visible ones first (frontmost first), then other desktops.
@@ -71,12 +85,30 @@ enum WindowManager {
         return sortedOnscreen + offscreen
     }
 
-    /// Raises the window and activates its app. The accessibility API only sees windows on
-    /// other Spaces after the Space switch that activating the app triggers, so the raise is
-    /// retried a few times with a short pause.
+    /// Raises the window and activates its app. The accessibility API only lists windows that
+    /// live on the CURRENT Space, so a window on another Space has to be reached by switching
+    /// there first — danach findet `raiseViaAccessibility` es ganz normal.
+    ///
+    /// Für die meisten Apps erledigt das `activate()` nebenbei mit. Beim Finder nicht: der ist
+    /// über den Schreibtisch immer schon „aktiv", `activate()` wechselt also keinen Space, und
+    /// die AX-Liste enthielt dauerhaft nur die Schreibtisch-`AXScrollArea` ohne Fenster-ID. Der
+    /// Retry-Loop lief acht Mal gegen eine Liste, die sich nie ändern konnte — Fokus ging zum
+    /// Finder, aber kein Fenster kam nach vorn (Nick, 2026-09-08).
     static func raise(_ info: WindowInfo) {
+        switchToSpace(of: info.id)
         NSRunningApplication(processIdentifier: info.pid)?.activate()
         attemptRaise(info, remainingAttempts: 8)
+    }
+
+    /// Macht den Space des Fensters zum aktiven, falls es auf einem anderen liegt.
+    /// Ohne Space-Zuordnung (etwa bei „auf allen Schreibtischen") bleibt alles wie es ist.
+    private static func switchToSpace(of windowID: CGWindowID) {
+        let connection = CGSMainConnectionID()
+        guard let spaces = CGSCopySpacesForWindows(connection, 7, [windowID] as CFArray) as? [UInt64],
+              let space = spaces.first,
+              space != CGSGetActiveSpace(connection) else { return }
+        let display = CGSCopyManagedDisplayForSpace(connection, space)
+        _ = CGSManagedDisplaySetCurrentSpace(connection, display, space)
     }
 
     private static func attemptRaise(_ info: WindowInfo, remainingAttempts: Int) {
