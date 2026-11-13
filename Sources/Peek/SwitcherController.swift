@@ -104,12 +104,12 @@ final class SwitcherController {
                                   Unmanaged.passUnretained(self).toOpaque())
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         focusObserver = observer
-        if let id = focusedWindowID(of: pid) { bumpMRU(id) }
+        if let id = Self.focusedWindowID(of: pid) { bumpMRU(id) }
     }
 
     /// The frontmost app's focused window — nil when it has none, e.g. Finder showing
     /// only the desktop.
-    private func focusedWindowID(of pid: pid_t) -> CGWindowID? {
+    private static func focusedWindowID(of pid: pid_t) -> CGWindowID? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
                                             kAXFocusedWindowAttribute as CFString, &value) == .success,
@@ -118,12 +118,16 @@ final class SwitcherController {
     }
 
     /// The process that actually owns the app's windows. Chrome web apps (Gemini, Gmail …)
-    /// run as their own process `com.google.Chrome.app.<id>`, which becomes frontmost, but
-    /// their windows belong to Chrome itself. Asking the shim for its focused window returned
-    /// nothing, so Gemini never reached the head of the history and Cmd-Tab jumped past it
-    /// (Nick, 2026-10-05). Same scheme for Edge and Brave.
+    /// run as their own process `com.google.Chrome.app.<id>`. Usually that process owns its
+    /// window itself; only when it reports no focused window do we fall back to the browser
+    /// (Chrome, Edge, Brave), which owned the windows in the case seen on 2026-10-05.
+    ///
+    /// Vorher wurde IMMER auf Chrome umgeleitet. In der Gmail-App galt damit Chromes eigenes
+    /// Fenster als "aktuell", Gmail landete auf Platz 2 und Cmd-Tab sprang zurück nach Gmail
+    /// (Nick, 2026-11-13).
     private static func windowOwnerPID(of app: NSRunningApplication) -> pid_t {
-        guard let bundleID = app.bundleIdentifier, let range = bundleID.range(of: ".app.") else {
+        guard let bundleID = app.bundleIdentifier, let range = bundleID.range(of: ".app."),
+              focusedWindowID(of: app.processIdentifier) == nil else {
             return app.processIdentifier
         }
         let browserID = String(bundleID[..<range.lowerBound])
@@ -250,7 +254,7 @@ final class SwitcherController {
         // puts the previous window at position 2. Deliberately the AX focus and not
         // `windows[0]`: with the desktop clicked, Finder is frontmost but owns no window, and
         // the z-order head is the window you actually want to go back to.
-        let focused = NSWorkspace.shared.frontmostApplication.flatMap { focusedWindowID(of: Self.windowOwnerPID(of: $0)) }
+        let focused = NSWorkspace.shared.frontmostApplication.flatMap { Self.focusedWindowID(of: Self.windowOwnerPID(of: $0)) }
         if let focused { bumpMRU(focused) }
         windows = sortedByMRU(windows)
 
