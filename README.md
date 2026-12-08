@@ -43,7 +43,8 @@ Peek has no Dock icon. It lives in the menu bar as a ▤ icon — click it for a
 the shortcuts, to see whether both permissions are granted (with a shortcut into the right
 System Settings pane if not), to toggle "start at login", and to quit.
 
-Peek starts automatically every time you log in. **If you quit it, start it again the way
+To have Peek start every time you log in, turn on "start at login" in that menu — Peek
+doesn't add itself on its own. **If you quit it, start it again the way
 you'd start any app** — from Launchpad, from the Applications folder, or with Spotlight
 (`Cmd-Space`, type "Peek"). No Terminal needed. While Peek isn't running, `Cmd-Tab` simply
 behaves like the normal macOS app switcher again.

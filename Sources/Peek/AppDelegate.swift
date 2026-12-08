@@ -9,7 +9,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
-        registerAsLoginItem()
 
         // Screen recording is required for window thumbnails and titles
         if !CGPreflightScreenCaptureAccess() {
@@ -28,15 +27,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.controller.start()
                 }
             }
-        }
-    }
-
-    /// Launches the app at every login from now on — but only the installed copy
-    /// in /Applications, never one running out of the build folder.
-    private func registerAsLoginItem() {
-        guard Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
-        if SMAppService.mainApp.status != .enabled {
-            try? SMAppService.mainApp.register()
         }
     }
 

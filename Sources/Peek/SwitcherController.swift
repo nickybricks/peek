@@ -80,14 +80,17 @@ final class SwitcherController {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.observeFocus(of: Self.windowOwnerPID(of: app))
+            self?.observeFocus(of: app.processIdentifier)
         }
         if let front = NSWorkspace.shared.frontmostApplication {
-            observeFocus(of: Self.windowOwnerPID(of: front))
+            observeFocus(of: front.processIdentifier)
         }
     }
 
-    private func observeFocus(of pid: pid_t) {
+    /// A freshly launched app (seen with Chrome web apps like Gmail) refuses the AX
+    /// registration for a few hundred ms with `cannotComplete`. Without a retry its focus
+    /// went unobserved until the next app switch (Nick, 2026-12-08).
+    private func observeFocus(of pid: pid_t, attempt: Int = 0) {
         if let old = focusObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .commonModes)
             focusObserver = nil
@@ -99,9 +102,16 @@ final class SwitcherController {
         }
         var observer: AXObserver?
         guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
-        AXObserverAddNotification(observer, AXUIElementCreateApplication(pid),
-                                  kAXFocusedWindowChangedNotification as CFString,
-                                  Unmanaged.passUnretained(self).toOpaque())
+        let result = AXObserverAddNotification(observer, AXUIElementCreateApplication(pid),
+                                               kAXFocusedWindowChangedNotification as CFString,
+                                               Unmanaged.passUnretained(self).toOpaque())
+        if result == .cannotComplete && attempt < 15 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                self?.observeFocus(of: pid, attempt: attempt + 1)
+            }
+            return
+        }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         focusObserver = observer
         if let id = Self.focusedWindowID(of: pid) { bumpMRU(id) }
@@ -115,24 +125,6 @@ final class SwitcherController {
                                             kAXFocusedWindowAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return Self.windowID(of: value as! AXUIElement)
-    }
-
-    /// The process that actually owns the app's windows. Chrome web apps (Gemini, Gmail …)
-    /// run as their own process `com.google.Chrome.app.<id>`. Usually that process owns its
-    /// window itself; only when it reports no focused window do we fall back to the browser
-    /// (Chrome, Edge, Brave), which owned the windows in the case seen on 2026-10-05.
-    ///
-    /// Vorher wurde IMMER auf Chrome umgeleitet. In der Gmail-App galt damit Chromes eigenes
-    /// Fenster als "aktuell", Gmail landete auf Platz 2 und Cmd-Tab sprang zurück nach Gmail
-    /// (Nick, 2026-11-13).
-    private static func windowOwnerPID(of app: NSRunningApplication) -> pid_t {
-        guard let bundleID = app.bundleIdentifier, let range = bundleID.range(of: ".app."),
-              focusedWindowID(of: app.processIdentifier) == nil else {
-            return app.processIdentifier
-        }
-        let browserID = String(bundleID[..<range.lowerBound])
-        return NSRunningApplication.runningApplications(withBundleIdentifier: browserID).first?.processIdentifier
-            ?? app.processIdentifier
     }
 
     private static func windowID(of element: AXUIElement) -> CGWindowID? {
@@ -187,13 +179,13 @@ final class SwitcherController {
             guard type == .keyDown, keyCode == KeyCode.tab else {
                 return Unmanaged.passUnretained(event)
             }
+            // Without a window to show, the key goes to the app — otherwise Option-Tab was
+            // lost in apps that have no window open (security review 2026-12-08)
             if flags.contains(.maskCommand) && !flags.contains(.maskAlternate) {
-                begin(mode: .allApps, backwards: flags.contains(.maskShift))
-                return nil
+                return begin(mode: .allApps, backwards: flags.contains(.maskShift)) ? nil : Unmanaged.passUnretained(event)
             }
             if flags.contains(.maskAlternate) && !flags.contains(.maskCommand) {
-                begin(mode: .currentApp, backwards: flags.contains(.maskShift))
-                return nil
+                return begin(mode: .currentApp, backwards: flags.contains(.maskShift)) ? nil : Unmanaged.passUnretained(event)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -242,19 +234,20 @@ final class SwitcherController {
 
     // MARK: - Lifecycle
 
-    private func begin(mode: SwitcherMode, backwards: Bool) {
+    /// Returns false when there is nothing to switch to and no session was started.
+    private func begin(mode: SwitcherMode, backwards: Bool) -> Bool {
         var windows = WindowManager.listWindows()
         if mode == .currentApp {
-            let frontPid = NSWorkspace.shared.frontmostApplication.map(Self.windowOwnerPID)
+            let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
             windows = windows.filter { $0.pid == frontPid }
         }
-        guard !windows.isEmpty else { return }
+        guard !windows.isEmpty else { return false }
 
         // Move the focused window to the head of the history, then sort by history — this
         // puts the previous window at position 2. Deliberately the AX focus and not
         // `windows[0]`: with the desktop clicked, Finder is frontmost but owns no window, and
         // the z-order head is the window you actually want to go back to.
-        let focused = NSWorkspace.shared.frontmostApplication.flatMap { Self.focusedWindowID(of: Self.windowOwnerPID(of: $0)) }
+        let focused = NSWorkspace.shared.frontmostApplication.flatMap { Self.focusedWindowID(of: $0.processIdentifier) }
         if let focused { bumpMRU(focused) }
         windows = sortedByMRU(windows)
 
@@ -293,6 +286,7 @@ final class SwitcherController {
                 self.state.windows[index].thumbnail = image
             }
         }
+        return true
     }
 
     private func commit(index: Int) {
